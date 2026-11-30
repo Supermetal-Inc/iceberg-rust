@@ -3086,9 +3086,11 @@ version = "0.10.1"
 dependencies = [
  "anyhow",
  "async-trait",
+ "backon",
  "bytes",
  "cfg-if 1.0.4",
  "futures",
+ "http 1.5.0",
  "iceberg",
  "iceberg-property-macro",
  "iceberg_test_utils",

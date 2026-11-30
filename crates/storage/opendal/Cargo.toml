@@ -55,6 +55,7 @@ opendal-s3 = ["opendal/services-s3", "reqsign-aws-v4", "reqsign-core"]
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+backon = { workspace = true }
 bytes = { workspace = true }
 cfg-if = { workspace = true }
 futures = { workspace = true }
@@ -71,6 +72,7 @@ url = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
+http = { workspace = true }
 iceberg_test_utils = { path = "../../test_utils", features = ["tests"] }
 reqwest = { workspace = true }
 serde_json = { workspace = true }

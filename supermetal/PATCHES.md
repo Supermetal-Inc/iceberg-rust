@@ -39,7 +39,7 @@ alone when no later patch depends on it.
 | SM-07 | `feat(writer): expose written size of partitioning writers` | Wasif | none | none, and a good candidate for an upstream PR | `tests/supermetal/written_size.rs` | Upstream exposes the sizes |
 | SM-08 | `feat(spec): make DataFile bounds public` | Wasif | none | none, and metrics truncation through `write.metadata.metrics.*` would replace it | `tests/supermetal/app_api.rs` | Upstream truncates bounds or exposes setters |
 | SM-09 | `feat(writer): add a deletion vector writer` | Wasif, from risingwavelabs/iceberg-rust | none | #3232 proposed the serializer and closed, and #3461 made `delete_vector` public | the `writer::base_writer::deletion_vector_writer` tests with the `ArrowReader` round trip, and `tests/supermetal/app_api.rs` | Upstream writes deletion vectors |
-| SM-10 | `feat(storage-opendal): make the write chunk size configurable` | Wasif | none | #3179 bounds S3 parts and is open | `crates/storage/opendal/tests/supermetal_chunk_size.rs` | Upstream bounds parts for GCS and ADLS as well |
+| SM-10 | `feat(storage-opendal): make the write chunk size configurable` | Wasif | none | #3179 merged on November 6 and bounds S3 parts | `crates/storage/opendal/tests/supermetal_chunk_size.rs` | Upstream bounds parts for GCS and ADLS as well |
 | SM-11 | `feat(rest): expose OAuth token expiry and regeneration` | Wasif | none | #3160 proposed automatic refresh and closed | `crates/catalog/rest/tests/supermetal_token.rs` | Upstream exposes the expiry and a forced refresh, which proactive refresh needs |
 | SM-12 | `feat(transaction): add commit_once so callers control retries` | Wasif | none | #3075, closed, and a good candidate for an upstream PR | `transaction::tests::test_commit_once_does_not_reload_or_retry`, `test_commit_once_readonly_table_fails` and `tests/supermetal/app_api.rs` | Upstream offers a commit without reload and retry |
 | SM-13 | `feat(transaction): let the snapshot producer add delete files and remove files` | Shawn Chang | none | builds on #3253, and #3564 and #3046 propose a merging producer | `transaction::snapshot::tests` | An upstream merging producer adds and removes delete files and passes these tests |
@@ -48,6 +48,7 @@ alone when no later patch depends on it.
 | SM-16 | `test: pin the fork APIs Supermetal calls` | Wasif | SM-08, SM-09, SM-10, SM-12, SM-14 and SM-15 | none | `tests/supermetal/app_api.rs` | Never, and it changes with the patches |
 | SM-17 | `chore: document and check the patch stack` | Wasif | none | none | `supermetal/check-stack.sh` | Never |
 | SM-18 | `fix(transaction): keep the bounds of position deletes in manifests` | Wasif | SM-13 and SM-14 | none | `row_delta::tests::position_deletes_keep_their_file_path_and_pos_bounds` | Fold its `snapshot.rs` change into SM-13 and its test into SM-14 at the next rebase |
+| SM-19 | `fix(storage): recover completed immutable S3 writes` | Wasif | none | OpenDAL #8584 tracks ambiguous write outcomes and #8585 changes completion error classification only | `crates/storage/opendal/src/lib.rs` tests in `tests::writer_close` | Drop when upstream recovers ambiguous completion and single PUT failures for fresh keys, bounds InvalidPart retries, and preserves default overwrite semantics |
 
 ## Behavior a new revision must keep
 
@@ -70,6 +71,7 @@ catches changes to upstream APIs.
 | Summary totals | `row_delta::tests::overwrite_keeps_table_totals`, `overwrite_files::tests::full_table_overwrite_resets_totals`, `partial_overwrite_keeps_other_files`, `full_overwrite_rejects_files_it_does_not_delete` |
 | Deletion vectors readable by upstream | `deletion_vector_writer::tests::test_deletion_vector_applied_by_reader` |
 | Formats Snowflake reads | `tests/supermetal/utc.rs`, `variant.rs`, `iceberg_schema.rs` |
+| Immutable S3 writes recover after a lost response, preserve overwrite failures, and bound InvalidPart retries | `tests::writer_close::close_recovers_only_a_matching_object`, `retry_layers_recover_a_completed_upload`, `invalid_part_retries_the_same_completion_with_a_limit`, `recovery_is_off_by_default` |
 
 ## Rebasing onto a new upstream
 
