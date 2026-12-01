@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use backon::{ExponentialBuilder, RetryableWithContext};
 use bytes::Bytes;
 use cfg_if::cfg_if;
 use futures::StreamExt;
@@ -118,8 +119,14 @@ pub use resolving::{OpenDalResolvingStorage, OpenDalResolvingStorageFactory};
 /// affected and stays at its 60-second default.
 pub const OPENDAL_IO_TIMEOUT_MS: &str = "opendal.io-timeout-ms";
 
+/// Recover failed S3 writer closes when the stored object has the expected size.
+/// Enable only when every writer uses a fresh key that no other writer can use.
+/// Does not affect [`Storage::write`]. Defaults to false.
+pub const OPENDAL_RECOVER_COMPLETED_WRITES: &str = "opendal.recover-completed-writes";
+
 /// Matches OpenDAL's `TimeoutLayer` default.
 const DEFAULT_IO_TIMEOUT_MS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
+const INVALID_PART_MAX_RETRIES: usize = 5;
 
 /// Backend-independent client settings shared by every [`OpenDalStorage`] variant.
 #[derive(Clone, Debug, Properties, Serialize, Deserialize)]
@@ -137,6 +144,9 @@ pub struct OpenDalClientConfig {
     /// becomes a single oversized multipart upload part.
     #[property(key = IO_CHUNK_SIZE, default = None)]
     write_chunk_size: Option<NonZeroUsize>,
+    /// See [`OPENDAL_RECOVER_COMPLETED_WRITES`] for the required key ownership guarantee.
+    #[property(key = OPENDAL_RECOVER_COMPLETED_WRITES, default = false)]
+    recover_completed_writes: bool,
 }
 
 impl Default for OpenDalClientConfig {
@@ -144,6 +154,7 @@ impl Default for OpenDalClientConfig {
         Self {
             io_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
             write_chunk_size: None,
+            recover_completed_writes: false,
         }
     }
 }
@@ -724,8 +735,12 @@ impl Storage for OpenDalStorage {
             Some(chunk_size) => op.writer_with(relative_path).chunk(chunk_size).await,
             None => op.writer(relative_path).await,
         };
+        let recovery = (self.client_config().recover_completed_writes
+            && op.info().scheme() == "s3")
+            .then(|| (op, relative_path.to_string()));
         Ok(Box::new(OpenDalWriter::new(
             writer.map_err(from_opendal_error)?,
+            recovery,
         )))
     }
 
@@ -810,15 +825,53 @@ impl FileRead for OpenDalReader {
 /// Wrapper around `opendal::Writer` that implements `FileWrite`.
 pub(crate) struct OpenDalWriter {
     inner: opendal::Writer,
+    recovery: Option<(Operator, String)>,
     bytes_written: u64,
 }
 
 impl OpenDalWriter {
-    pub(crate) fn new(inner: opendal::Writer) -> Self {
+    pub(crate) fn new(inner: opendal::Writer, recovery: Option<(Operator, String)>) -> Self {
         Self {
             inner,
+            recovery,
             bytes_written: 0,
         }
+    }
+
+    async fn close_once(&mut self) -> (&mut Self, opendal::Result<opendal::Metadata>) {
+        let result = match (self.inner.close().await, &self.recovery) {
+            (Err(error), Some((op, path))) => {
+                // A lost response can leave a complete object behind. Fresh keys make
+                // its size evidence of this writer's success, including a single PUT.
+                match op.stat(path).await {
+                    Ok(stored) if stored.content_length() == self.bytes_written => Ok(stored),
+                    _ => Err(error),
+                }
+            }
+            (result, _) => result,
+        };
+        (self, result)
+    }
+
+    async fn close_with_recovery(&mut self) -> opendal::Result<opendal::Metadata> {
+        let (_, result) = Self::close_once
+            .retry(
+                ExponentialBuilder::default()
+                    .with_min_delay(Duration::from_secs(1))
+                    .with_max_delay(Duration::from_secs(10))
+                    .with_max_times(INVALID_PART_MAX_RETRIES)
+                    .with_jitter(),
+            )
+            .context(&mut *self)
+            // OpenDAL 0.58 exposes the S3 code only in its error message. MinIO can
+            // briefly reject an uploaded part; close retains the upload ID and parts.
+            .when(|error| {
+                error
+                    .message()
+                    .starts_with("S3Error { code: \"InvalidPart\",")
+            })
+            .await;
+        result
     }
 }
 
@@ -834,9 +887,12 @@ impl FileWrite for OpenDalWriter {
     }
 
     async fn close(&mut self) -> Result<FileMetadata> {
-        let metadata = opendal::Writer::close(&mut self.inner)
-            .await
-            .map_err(from_opendal_error)?;
+        let metadata = if self.recovery.is_some() {
+            self.close_with_recovery().await
+        } else {
+            self.inner.close().await
+        }
+        .map_err(from_opendal_error)?;
 
         // Object stores may omit the size (reported as 0); validate only a reported nonzero size.
         let reported_size = metadata.content_length();
@@ -1233,5 +1289,203 @@ mod tests {
                 .unwrap(),
             "path/to/file.parquet"
         );
+    }
+
+    #[cfg(feature = "opendal-s3")]
+    mod writer_close {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use bytes::Bytes;
+        use http::{Request, Response};
+        use iceberg::io::FileWrite;
+        use opendal::layers::{RetryLayer, TimeoutLayer};
+        use opendal::{
+            Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext, Operator,
+        };
+
+        use super::OpenDalWriter;
+
+        type Reply = (&'static str, u16, &'static str);
+
+        #[derive(Clone, Default)]
+        struct S3Replies {
+            replies: Arc<Mutex<VecDeque<Reply>>>,
+            first_complete: Arc<Mutex<Option<Bytes>>>,
+        }
+
+        impl HttpTransport for S3Replies {
+            async fn fetch(&self, request: Request<Buffer>) -> opendal::Result<Response<HttpBody>> {
+                let (method, status, body) =
+                    self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        panic!("unexpected {} {}", request.method(), request.uri())
+                    });
+                assert_eq!(request.method().as_str(), method);
+                if method == "POST" && body != INITIATE {
+                    assert_eq!(request.uri().query(), Some("uploadId=test-upload"));
+                    let complete = request.body().to_bytes();
+                    let mut first = self.first_complete.lock().unwrap();
+                    assert_eq!(first.get_or_insert_with(|| complete.clone()), &complete);
+                }
+                // Status 0 leaves the response pending until TimeoutLayer cancels it.
+                if status == 0 {
+                    return futures::future::pending().await;
+                }
+                let size = if method == "HEAD" && status == 200 {
+                    body.parse::<usize>().unwrap()
+                } else {
+                    body.len()
+                };
+                let body = if method == "HEAD" { "" } else { body };
+                Ok(Response::builder()
+                    .status(status)
+                    .header("content-length", size)
+                    .header("etag", "\"test-etag\"")
+                    .body(HttpBody::new(
+                        futures::stream::iter([Ok(Buffer::from(body))]),
+                        None,
+                    ))
+                    .unwrap())
+            }
+        }
+
+        const INITIATE: &str = "<InitiateMultipartUploadResult><UploadId>test-upload</UploadId></InitiateMultipartUploadResult>";
+        const NO_UPLOAD: &str = "<Error><Code>NoSuchUpload</Code></Error>";
+        const INVALID_PART: &str = "<Error><Code>InvalidPart</Code></Error>";
+        const COMPLETE: &str =
+            "<CompleteMultipartUploadResult><ETag>test-etag</ETag></CompleteMultipartUploadResult>";
+        const PART_SIZE: usize = 5 * 1024 * 1024;
+
+        async fn writer(
+            replies: &[Reply],
+            recover: bool,
+            multipart: bool,
+        ) -> (OpenDalWriter, S3Replies) {
+            let transport = S3Replies::default();
+            if multipart {
+                transport.replies.lock().unwrap().extend([
+                    ("POST", 200, INITIATE),
+                    ("PUT", 200, ""),
+                    ("PUT", 200, ""),
+                ]);
+            }
+            transport.replies.lock().unwrap().extend(replies);
+            let service = opendal::services::S3::default()
+                .bucket("test-bucket")
+                .region("us-east-1")
+                .endpoint("http://s3.invalid")
+                .access_key_id("test-key")
+                .secret_access_key("test-secret");
+            let op = Operator::new(service)
+                .unwrap()
+                .with_context(
+                    OperationContext::new()
+                        .with_http_transport(HttpTransporter::new(transport.clone())),
+                )
+                .layer(TimeoutLayer::new().with_io_timeout(Duration::from_secs(120)))
+                .layer(RetryLayer::new());
+            let inner = op.writer_with("fresh-key").chunk(PART_SIZE).await.unwrap();
+            let mut writer = OpenDalWriter::new(inner, recover.then(|| (op, "fresh-key".into())));
+            writer
+                .write(Bytes::from(vec![
+                    42;
+                    if multipart { PART_SIZE + 1 } else { 4 }
+                ]))
+                .await
+                .unwrap();
+            (writer, transport)
+        }
+
+        #[tokio::test]
+        async fn close_recovers_only_a_matching_object() {
+            for (status, code, size, succeeds) in [
+                (404, NO_UPLOAD, None, false),
+                (404, NO_UPLOAD, Some("5242880"), false),
+                (
+                    412,
+                    "<Error><Code>PreconditionFailed</Code></Error>",
+                    Some("4"),
+                    true,
+                ),
+            ] {
+                let multipart = status != 412;
+                let replies = [
+                    (if multipart { "POST" } else { "PUT" }, status, code),
+                    (
+                        "HEAD",
+                        if size.is_some() { 200 } else { 404 },
+                        size.unwrap_or(""),
+                    ),
+                ];
+                let (mut writer, transport) = writer(&replies, true, multipart).await;
+                let result = writer.close().await.map(|metadata| metadata.size);
+                assert_eq!(result.is_ok(), succeeds, "{size:?}: {result:?}");
+                if let Ok(size) = result {
+                    assert_eq!(size, if multipart { PART_SIZE as u64 + 1 } else { 4 });
+                } else {
+                    assert!(result.unwrap_err().to_string().contains("NoSuchUpload"));
+                }
+                assert!(transport.replies.lock().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn retry_layers_recover_a_completed_upload() {
+            for status in [503, 0] {
+                let replies = [
+                    ("POST", status, "<Error><Code>SlowDown</Code></Error>"),
+                    ("POST", 404, NO_UPLOAD),
+                    ("HEAD", 200, "5242881"),
+                ];
+                let (mut writer, transport) = writer(&replies, true, true).await;
+                assert_eq!(writer.close().await.unwrap().size, PART_SIZE as u64 + 1);
+                assert!(transport.replies.lock().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn invalid_part_retries_the_same_completion_with_a_limit() {
+            for (failures, succeeds) in [(1, true), (super::INVALID_PART_MAX_RETRIES + 1, false)] {
+                let mut replies = Vec::new();
+                for _ in 0..failures {
+                    replies.extend([("POST", 400, INVALID_PART), ("HEAD", 404, "")]);
+                }
+                if succeeds {
+                    replies.push(("POST", 200, COMPLETE));
+                }
+                let (mut writer, transport) = writer(&replies, true, true).await;
+                let result = writer.close().await.map(|metadata| metadata.size);
+                assert_eq!(result.is_ok(), succeeds, "{result:?}");
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("InvalidPart"));
+                }
+                assert!(transport.replies.lock().unwrap().is_empty());
+            }
+        }
+
+        #[tokio::test]
+        async fn recovery_is_off_by_default() {
+            let config = super::OpenDalClientConfig::default();
+            let replies = [("PUT", 412, "<Error><Code>PreconditionFailed</Code></Error>")];
+            let (mut overwrite, transport) =
+                writer(&replies, config.recover_completed_writes, false).await;
+            assert!(
+                overwrite
+                    .close()
+                    .await
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("PreconditionFailed")
+            );
+            assert!(transport.replies.lock().unwrap().is_empty());
+
+            let replies = [("POST", 400, INVALID_PART)];
+            let (mut writer, transport) =
+                writer(&replies, config.recover_completed_writes, true).await;
+            assert!(writer.close().await.is_err());
+            assert!(transport.replies.lock().unwrap().is_empty());
+        }
     }
 }
