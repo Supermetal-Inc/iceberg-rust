@@ -124,6 +124,10 @@ pub const OPENDAL_IO_TIMEOUT_MS: &str = "opendal.io-timeout-ms";
 /// Does not affect [`Storage::write`]. Defaults to false.
 pub const OPENDAL_RECOVER_COMPLETED_WRITES: &str = "opendal.recover-completed-writes";
 
+/// Parts that one writer uploads at once. Each part in flight holds a chunk of
+/// [`IO_CHUNK_SIZE`] bytes in memory, so set it only where few writers are open. Defaults to one.
+pub const OPENDAL_WRITE_CONCURRENCY: &str = "opendal.write-concurrency";
+
 /// Matches OpenDAL's `TimeoutLayer` default.
 const DEFAULT_IO_TIMEOUT_MS: NonZeroU64 = NonZeroU64::new(10_000).unwrap();
 const INVALID_PART_MAX_RETRIES: usize = 5;
@@ -144,6 +148,9 @@ pub struct OpenDalClientConfig {
     /// becomes a single oversized multipart upload part.
     #[property(key = IO_CHUNK_SIZE, default = None)]
     write_chunk_size: Option<NonZeroUsize>,
+    /// From [`OPENDAL_WRITE_CONCURRENCY`].
+    #[property(key = OPENDAL_WRITE_CONCURRENCY, default = None)]
+    write_concurrency: Option<NonZeroUsize>,
     /// See [`OPENDAL_RECOVER_COMPLETED_WRITES`] for the required key ownership guarantee.
     #[property(key = OPENDAL_RECOVER_COMPLETED_WRITES, default = false)]
     recover_completed_writes: bool,
@@ -154,6 +161,7 @@ impl Default for OpenDalClientConfig {
         Self {
             io_timeout_ms: DEFAULT_IO_TIMEOUT_MS,
             write_chunk_size: None,
+            write_concurrency: None,
             recover_completed_writes: false,
         }
     }
@@ -166,6 +174,10 @@ impl OpenDalClientConfig {
 
     pub(crate) fn write_chunk_size(&self) -> Option<usize> {
         self.write_chunk_size.map(NonZeroUsize::get)
+    }
+
+    pub(crate) fn write_concurrency(&self) -> Option<usize> {
+        self.write_concurrency.map(NonZeroUsize::get)
     }
 }
 
@@ -731,10 +743,15 @@ impl Storage for OpenDalStorage {
 
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
         let (op, relative_path) = self.create_operator(&path)?;
-        let writer = match self.client_config().write_chunk_size() {
-            Some(chunk_size) => op.writer_with(relative_path).chunk(chunk_size).await,
-            None => op.writer(relative_path).await,
-        };
+        let config = self.client_config();
+        let mut writer = op.writer_with(relative_path);
+        if let Some(chunk_size) = config.write_chunk_size() {
+            writer = writer.chunk(chunk_size);
+        }
+        if let Some(concurrent) = config.write_concurrency() {
+            writer = writer.concurrent(concurrent);
+        }
+        let writer = writer.await;
         let recovery = (self.client_config().recover_completed_writes
             && op.info().scheme() == "s3")
             .then(|| (op, relative_path.to_string()));

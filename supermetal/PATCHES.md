@@ -49,6 +49,7 @@ alone when no later patch depends on it.
 | SM-17 | `chore: document and check the patch stack` | Wasif | none | none | `supermetal/check-stack.sh` | Never |
 | SM-18 | `fix(transaction): keep the bounds of position deletes in manifests` | Wasif | SM-13 and SM-14 | none | `row_delta::tests::position_deletes_keep_their_file_path_and_pos_bounds` | Fold its `snapshot.rs` change into SM-13 and its test into SM-14 at the next rebase |
 | SM-19 | `fix(storage): recover completed immutable S3 writes` | Wasif | none | OpenDAL #8584 tracks ambiguous write outcomes and #8585 changes completion error classification only | `crates/storage/opendal/src/lib.rs` tests in `tests::writer_close` | Drop when upstream recovers ambiguous completion and single PUT failures for fresh keys, bounds InvalidPart retries, and preserves default overwrite semantics |
+| SM-20 | `feat(storage-opendal): make the write concurrency configurable` | Wasif | none | none, and a good candidate for an upstream PR | none | Upstream lets a `FileIO` set how many parts its writers upload at once |
 
 ## Behavior a new revision must keep
 
