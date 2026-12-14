@@ -158,7 +158,7 @@ where
     ///
     /// `true` if a new file should be started, `false` otherwise
     fn should_roll(&self) -> bool {
-        self.current_written_size() > self.target_file_size
+        self.target_file_size != usize::MAX && self.current_written_size() > self.target_file_size
     }
 
     fn new_output_file(&self, partition_key: &Option<PartitionKey>) -> Result<OutputFile> {
