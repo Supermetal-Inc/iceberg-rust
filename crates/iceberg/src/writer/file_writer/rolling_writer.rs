@@ -158,7 +158,7 @@ where
     ///
     /// `true` if a new file should be started, `false` otherwise
     fn should_roll(&self) -> bool {
-        self.target_file_size != usize::MAX && self.current_written_size() > self.target_file_size
+        self.target_file_size < usize::MAX && self.current_written_size() > self.target_file_size
     }
 
     fn new_output_file(&self, partition_key: &Option<PartitionKey>) -> Result<OutputFile> {
@@ -195,9 +195,7 @@ where
                     .build(self.new_output_file(partition_key)?)
                     .await?,
             );
-        }
-
-        if self.should_roll()
+        } else if self.should_roll()
             && let Some(inner) = self.inner.take()
         {
             // close the current writer, roll to a new file

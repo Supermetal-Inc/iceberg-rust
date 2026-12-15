@@ -73,60 +73,82 @@ pub struct NanValueCountVisitor {
     /// Stores field ID to NaN value count mapping
     pub nan_value_counts: HashMap<i32, u64>,
     match_mode: FieldMatchMode,
-    batch_layout: Option<BatchLayout>,
+    layout: LayoutCache,
 }
 
-struct BatchLayout {
-    iceberg_schema: SchemaRef,
-    arrow_schema: ArrowSchemaRef,
-    /// Nested fields use the schema visitor.
-    flat_float_columns: Option<Vec<(usize, i32)>>,
+enum LayoutCache {
+    Uninitialized,
+    Nested {
+        iceberg_schema: SchemaRef,
+    },
+    Flat {
+        iceberg_schema: SchemaRef,
+        arrow_schema: ArrowSchemaRef,
+        float_columns: Vec<FloatColumn>,
+    },
 }
 
-impl BatchLayout {
-    fn new(
+enum FloatColumn {
+    Float32 { index: usize, field_id: i32 },
+    Float64 { index: usize, field_id: i32 },
+}
+
+impl LayoutCache {
+    fn build(
         iceberg_schema: &SchemaRef,
         arrow_schema: &ArrowSchemaRef,
         match_mode: FieldMatchMode,
     ) -> Result<Self> {
         let fields = iceberg_schema.as_struct().fields();
-        let flat_float_columns = if fields.iter().all(|field| {
-            matches!(
+        if fields.iter().any(|field| {
+            !matches!(
                 field.field_type.as_ref(),
                 Type::Primitive(_) | Type::Variant(_)
             )
         }) {
-            let mut columns = Vec::new();
-            for field in fields {
-                let (index, arrow_field) = arrow_schema
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .find(|(_, arrow_field)| match_mode.match_field(arrow_field, field))
-                    .ok_or_else(|| {
-                        invalid_data!("Field id {} not found in struct array", field.id)
-                    })?;
-                if matches!(
-                    arrow_field.data_type(),
-                    DataType::Float32 | DataType::Float64
-                ) {
-                    columns.push((index, field.id));
-                }
+            return Ok(Self::Nested {
+                iceberg_schema: iceberg_schema.clone(),
+            });
+        }
+
+        let mut float_columns = Vec::new();
+        for field in fields {
+            let (index, arrow_field) = arrow_schema
+                .fields()
+                .iter()
+                .enumerate()
+                .find(|(_, arrow_field)| match_mode.match_field(arrow_field, field))
+                .ok_or_else(|| invalid_data!("Field id {} not found in struct array", field.id))?;
+            let field_id = field.id;
+            match arrow_field.data_type() {
+                DataType::Float32 => float_columns.push(FloatColumn::Float32 { index, field_id }),
+                DataType::Float64 => float_columns.push(FloatColumn::Float64 { index, field_id }),
+                _ => {}
             }
-            Some(columns)
-        } else {
-            None
-        };
-        Ok(Self {
+        }
+        Ok(Self::Flat {
             iceberg_schema: iceberg_schema.clone(),
             arrow_schema: arrow_schema.clone(),
-            flat_float_columns,
+            float_columns,
         })
     }
 
     fn matches(&self, iceberg_schema: &SchemaRef, arrow_schema: &ArrowSchemaRef) -> bool {
-        Arc::ptr_eq(&self.iceberg_schema, iceberg_schema)
-            && (Arc::ptr_eq(&self.arrow_schema, arrow_schema) || self.arrow_schema == *arrow_schema)
+        match self {
+            Self::Uninitialized => false,
+            Self::Nested {
+                iceberg_schema: cached,
+            } => Arc::ptr_eq(cached, iceberg_schema),
+            Self::Flat {
+                iceberg_schema: cached_iceberg,
+                arrow_schema: cached_arrow,
+                ..
+            } => {
+                Arc::ptr_eq(cached_iceberg, iceberg_schema)
+                    && (Arc::ptr_eq(cached_arrow, arrow_schema)
+                        || cached_arrow.fields() == arrow_schema.fields())
+            }
+        }
     }
 }
 
@@ -218,28 +240,28 @@ impl NanValueCountVisitor {
         Self {
             nan_value_counts: HashMap::new(),
             match_mode,
-            batch_layout: None,
+            layout: LayoutCache::Uninitialized,
         }
     }
 
     /// Compute nan value counts in given schema and record batch
-    pub(crate) fn compute(&mut self, schema: &SchemaRef, batch: &RecordBatch) -> Result<()> {
+    pub fn compute(&mut self, schema: &SchemaRef, batch: &RecordBatch) -> Result<()> {
         let arrow_schema = batch.schema_ref();
-        if !self
-            .batch_layout
-            .as_ref()
-            .is_some_and(|layout| layout.matches(schema, arrow_schema))
-        {
-            self.batch_layout = Some(BatchLayout::new(schema, arrow_schema, self.match_mode)?);
+        if !self.layout.matches(schema, arrow_schema) {
+            self.layout = LayoutCache::build(schema, arrow_schema, self.match_mode)?;
         }
-        if let Some(columns) = self
-            .batch_layout
-            .as_ref()
-            .and_then(|layout| layout.flat_float_columns.as_ref())
-        {
-            for &(index, field_id) in columns {
-                let column = batch.column(index);
-                count_float_nans!(column, self, field_id);
+        if let LayoutCache::Flat { float_columns, .. } = &self.layout {
+            for column in float_columns {
+                match *column {
+                    FloatColumn::Float32 { index, field_id } => {
+                        let column = batch.column(index);
+                        cast_and_update_cnt_map!(Float32Array, column, self, field_id);
+                    }
+                    FloatColumn::Float64 { index, field_id } => {
+                        let column = batch.column(index);
+                        cast_and_update_cnt_map!(Float64Array, column, self, field_id);
+                    }
+                }
             }
             return Ok(());
         }
