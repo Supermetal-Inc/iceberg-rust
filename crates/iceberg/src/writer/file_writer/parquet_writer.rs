@@ -643,9 +643,7 @@ impl FileWriter for ParquetWriter {
 
         self.current_row_num += batch.num_rows();
 
-        let batch_c = batch.clone();
-        self.nan_value_count_visitor
-            .compute(self.schema.clone(), batch_c)?;
+        self.nan_value_count_visitor.compute(&self.schema, batch)?;
 
         // Lazy initialize the writer
         let writer = if let Some(writer) = &mut self.inner_writer {
