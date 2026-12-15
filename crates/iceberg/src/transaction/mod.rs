@@ -90,6 +90,13 @@ pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
 use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
 
+/// How many manifests a commit reads at once to validate it.
+const MANIFEST_READ_CONCURRENCY: usize = 16;
+
+/// How many manifest entries a task decodes before it yields. Decoding never waits, so without
+/// yielding an aborted task would read its manifest to the end.
+const ENTRIES_PER_YIELD: usize = 1024;
+
 /// Table transaction.
 pub struct Transaction {
     table: Table,

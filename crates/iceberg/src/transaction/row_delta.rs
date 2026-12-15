@@ -436,6 +436,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_check_skips_deleted_only_manifests_and_rejects_live_files() {
+        let base = make_v2_minimal_table();
+        let delete = pos_delete_v2("test/delete.parquet", &base);
+        let mut added = commit_with_fresh_state(
+            Transaction::new(&base)
+                .row_delta()
+                .add_delete_files([delete.clone()]),
+            &base,
+        )
+        .await
+        .unwrap();
+        let table = table_with_snapshot(&base, first_snapshot(added.take_updates()));
+        let mut removed = commit_with_fresh_state(
+            Transaction::new(&table)
+                .row_delta()
+                .remove_delete_files([delete]),
+            &table,
+        )
+        .await
+        .unwrap();
+        let table = table_with_snapshot(&table, first_snapshot(removed.take_updates()));
+        let snapshot = table.metadata().current_snapshot().unwrap();
+        let list = table.manifest_list_reader(snapshot).load().await.unwrap();
+        table
+            .file_io()
+            .delete(&list.entries()[0].manifest_path)
+            .await
+            .unwrap();
+
+        let file = data_file("test/data.parquet", &table);
+        let action = Transaction::new(&table)
+            .row_delta()
+            .with_check_duplicate(true)
+            .add_data_files([file.clone()]);
+        let mut commit = commit_with_fresh_state(action.clone(), &table)
+            .await
+            .unwrap();
+        let table = table_with_snapshot(&table, first_snapshot(commit.take_updates()));
+        let Err(error) = commit_with_fresh_state(action, &table).await else {
+            panic!("expected a duplicate file error");
+        };
+        assert_eq!(error.kind(), crate::ErrorKind::DataInvalid);
+        assert!(error.message().contains("already referenced"));
+        assert!(error.message().contains(file.file_path()));
+    }
+
+    #[tokio::test]
     async fn rejects_data_file_in_delete_bucket() {
         let table = make_v2_minimal_table();
         let tx = Transaction::new(&table);

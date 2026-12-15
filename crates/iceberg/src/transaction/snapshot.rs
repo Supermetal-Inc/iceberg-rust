@@ -17,10 +17,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
+use futures::{StreamExt, stream};
 use ordered_float::OrderedFloat;
 use uuid::Uuid;
 
@@ -33,8 +33,8 @@ use crate::spec::{
     StructType, Summary, TableProperties, set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
-use crate::transaction::ActionCommit;
 use crate::transaction::validate::SnapshotValidator;
+use crate::transaction::{ActionCommit, ENTRIES_PER_YIELD, MANIFEST_READ_CONCURRENCY};
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate, metadata_columns};
 
 /// A trait that defines how different table operations produce new snapshots.
@@ -407,11 +407,11 @@ impl<'a> SnapshotProducer<'a> {
             return Ok(());
         };
 
-        let new_files: HashSet<&str> = self
+        let new_files: HashSet<String> = self
             .added_data_files
             .iter()
             .chain(&self.added_delete_files)
-            .map(|df| df.file_path.as_str())
+            .map(|df| df.file_path.clone())
             .collect();
         if new_files.is_empty() {
             return Ok(());
@@ -424,32 +424,41 @@ impl<'a> SnapshotProducer<'a> {
             .load()
             .await?;
 
-        let new_files_ref = &new_files;
-        let referenced_files: Vec<String> = manifest_list
+        let new_files = Arc::new(new_files);
+        let manifests = manifest_list
             .consume_entries()
             .into_iter()
-            .map(|entry| {
+            .filter(ManifestFile::may_have_live_files)
+            .collect::<Vec<_>>();
+        let mut searches = stream::iter(manifests)
+            .map(|manifest| {
                 let reader = self.table.manifest_reader();
-                runtime.io().spawn(async move { reader.read(&entry).await })
+                let new_files = new_files.clone();
+                runtime
+                    .io()
+                    .spawn(async move {
+                        let entries = reader.read_entries(&manifest).await?;
+                        for (i, entry) in entries.enumerate() {
+                            let entry = entry?;
+                            if entry.is_alive() && new_files.contains(entry.file_path()) {
+                                return Ok(Some(entry.data_file.file_path));
+                            }
+                            if (i + 1).is_multiple_of(ENTRIES_PER_YIELD) {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        Ok::<_, Error>(None)
+                    })
+                    .abort_on_drop()
             })
-            .collect::<FuturesUnordered<_>>()
-            .try_fold(Vec::new(), |mut acc, manifest| async move {
-                acc.extend(
-                    manifest?
-                        .entries()
-                        .iter()
-                        .filter(|e| new_files_ref.contains(e.file_path()) && e.is_alive())
-                        .map(|e| e.file_path().to_string()),
-                );
-                Ok(acc)
-            })
-            .await?;
+            .buffer_unordered(MANIFEST_READ_CONCURRENCY);
 
-        if !referenced_files.is_empty() {
-            return Err(invalid_data!(
-                "Cannot add files that are already referenced by table, files: {}",
-                referenced_files.join(", ")
-            ));
+        while let Some(result) = searches.next().await {
+            if let Some(path) = result?? {
+                return Err(invalid_data!(
+                    "Cannot add files that are already referenced by table, files: {path}"
+                ));
+            }
         }
 
         Ok(())

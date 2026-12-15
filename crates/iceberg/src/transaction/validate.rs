@@ -21,8 +21,7 @@ use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::sync::Arc;
 
-use futures::SinkExt;
-use futures::future::try_join_all;
+use futures::{SinkExt, StreamExt, TryStreamExt, stream};
 
 use crate::delete_file_index::DeleteFileIndex;
 use crate::error::Result;
@@ -33,6 +32,7 @@ use crate::spec::{
     TableMetadata,
 };
 use crate::table::Table;
+use crate::transaction::MANIFEST_READ_CONCURRENCY;
 use crate::util::snapshot::ancestors_between;
 use crate::{Error, ErrorKind};
 
@@ -68,7 +68,7 @@ pub(crate) trait SnapshotValidator {
 
 /// Collects, for each snapshot after `from_snapshot_id` up to `to_snapshot_id` whose operation
 /// is one of `matching_operations`, the manifests of `manifest_content_type` that the snapshot
-/// added, newest snapshot first.
+/// added that can contain live files, newest snapshot first.
 ///
 /// # Arguments
 ///
@@ -109,6 +109,7 @@ async fn validation_history(
                 .filter(|manifest| {
                     manifest.content == manifest_content_type
                         && manifest.added_snapshot_id == current_snapshot.snapshot_id()
+                        && manifest.may_have_live_files()
                 })
                 .collect();
             manifests_by_snapshot.push(manifests);
@@ -171,6 +172,10 @@ pub(crate) async fn validate_no_new_deletes_for_data_files(
     )
     .await?;
 
+    if delete_manifests_by_snapshot.iter().all(Vec::is_empty) {
+        return Ok(());
+    }
+
     // Get starting seq num from starting snapshot if available
     let starting_sequence_number = from_snapshot_id
         .and_then(|id| base.metadata().snapshot_by_id(id))
@@ -198,14 +203,12 @@ pub(crate) async fn validate_no_new_deletes_for_data_files(
     // and an index holds at most one deletion vector per data file.
     for delete_manifests in delete_manifests_by_snapshot {
         let (delete_file_index, mut delete_file_tx) = DeleteFileIndex::new(base.runtime().clone());
-        let manifests = try_join_all(
-            delete_manifests
-                .iter()
-                .map(|f| base.manifest_reader().read(f))
-                .collect::<Vec<_>>(),
-        )
-        .await?;
-        for entry in manifests.iter().flat_map(|manifest| manifest.entries()) {
+        let mut entries = stream::iter(delete_manifests)
+            .map(|manifest| async move { base.manifest_reader().read(&manifest).await })
+            .buffer_unordered(MANIFEST_READ_CONCURRENCY)
+            .map_ok(|manifest| stream::iter(manifest.into_parts().0).map(Ok::<_, Error>))
+            .try_flatten();
+        while let Some(entry) = entries.try_next().await? {
             // Only deletes added after the starting snapshot can conflict. DELETED entries are
             // not live, and a rewritten manifest carries older deletes forward as EXISTING
             // entries with their original sequence numbers.

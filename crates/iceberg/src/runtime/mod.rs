@@ -48,6 +48,31 @@ impl<T: Send + 'static> Future for JoinHandle<T> {
     }
 }
 
+impl<T> JoinHandle<T> {
+    /// Aborts the task when the returned handle is dropped.
+    pub(crate) fn abort_on_drop(self) -> AbortOnDropHandle<T> {
+        AbortOnDropHandle(self)
+    }
+}
+
+/// A [`JoinHandle`] that aborts its task on drop. Abort takes effect at the task's next
+/// `.await`.
+pub(crate) struct AbortOnDropHandle<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDropHandle<T> {
+    fn drop(&mut self) {
+        self.0.0.abort();
+    }
+}
+
+impl<T: Send + 'static> Future for AbortOnDropHandle<T> {
+    type Output = Result<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.get_mut().0).poll(cx)
+    }
+}
+
 /// Handle to a single tokio runtime.
 ///
 /// Wraps a [`tokio::runtime::Handle`], which is cheap to clone. The caller is
@@ -308,5 +333,34 @@ mod tests {
         let handle = rt.io().spawn(async { 1 });
         let result = driver.block_on(handle);
         assert!(result.is_err(), "expected error after runtime shutdown");
+    }
+}
+
+#[cfg(test)]
+mod abort_on_drop_tests {
+    use super::Runtime;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_the_handle_cancels_the_task() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = Runtime::current()
+            .io()
+            .spawn(async move {
+                let _tx = tx;
+                std::future::pending::<()>().await
+            })
+            .abort_on_drop();
+        drop(handle);
+
+        let closed = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .expect("task was not aborted");
+        assert!(closed.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn awaiting_the_handle_returns_the_output() {
+        let handle = Runtime::current().io().spawn(async { 9 }).abort_on_drop();
+        assert_eq!(handle.await.unwrap(), 9);
     }
 }
