@@ -70,6 +70,14 @@ async fn supermetal_calls(
         }
     }
 
+    // A truncate with bounded memory in `executor.rs`.
+    let tx = Transaction::new(table);
+    let tx = tx
+        .truncate_table()
+        .set_snapshot_properties(snapshot_properties.clone())
+        .apply(tx)?;
+    tx.commit_once(catalog).await?;
+
     // A truncate in `executor.rs`.
     let tx = Transaction::new(table);
     let tx = tx

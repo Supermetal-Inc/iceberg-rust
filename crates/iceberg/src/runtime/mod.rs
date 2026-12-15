@@ -59,9 +59,15 @@ impl<T> JoinHandle<T> {
 /// `.await`.
 pub(crate) struct AbortOnDropHandle<T>(JoinHandle<T>);
 
+impl<T> AbortOnDropHandle<T> {
+    pub(crate) fn abort(&self) {
+        self.0.0.abort();
+    }
+}
+
 impl<T> Drop for AbortOnDropHandle<T> {
     fn drop(&mut self) {
-        self.0.0.abort();
+        self.abort();
     }
 }
 

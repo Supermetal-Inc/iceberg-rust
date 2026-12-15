@@ -61,6 +61,7 @@ mod overwrite_files;
 mod row_delta;
 mod snapshot;
 mod sort_order;
+mod truncate_table;
 mod update_location;
 mod update_properties;
 mod update_schema;
@@ -83,6 +84,7 @@ pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::overwrite_files::OverwriteFilesAction;
 pub use crate::transaction::row_delta::RowDeltaAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
+pub use crate::transaction::truncate_table::TruncateTableAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
@@ -162,6 +164,12 @@ impl Transaction {
     /// Overwrite a set of data files of table.
     pub fn overwrite_files(&self) -> OverwriteFilesAction {
         OverwriteFilesAction::new()
+    }
+
+    /// Removes all live data and delete files in one overwrite snapshot. Adds no snapshot when
+    /// the table has no live files.
+    pub fn truncate_table(&self) -> TruncateTableAction {
+        TruncateTableAction::new()
     }
 
     /// Row delta. Adds data files and delete files, and optionally marks

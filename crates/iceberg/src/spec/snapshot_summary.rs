@@ -100,6 +100,33 @@ impl SnapshotSummaryCollector {
         }
     }
 
+    /// Removes a file without counting it under its partition, so memory does not grow with the
+    /// number of partitions.
+    pub(crate) fn remove_file_without_partition_metrics(&mut self, data_file: &DataFile) {
+        self.metrics.remove_file(data_file);
+    }
+
+    /// Builds the summary of an overwrite that leaves the table empty. Counted metrics and zero
+    /// totals replace `properties` of the same name.
+    pub(crate) fn into_truncate_summary(self, mut properties: HashMap<String, String>) -> Summary {
+        properties.extend(self.metrics.to_map());
+        for key in [
+            TOTAL_DATA_FILES,
+            TOTAL_DELETE_FILES,
+            TOTAL_RECORDS,
+            TOTAL_FILE_SIZE,
+            TOTAL_POSITION_DELETES,
+            TOTAL_EQUALITY_DELETES,
+        ] {
+            properties.insert(key.to_string(), "0".to_string());
+        }
+        set_iceberg_version(&mut properties);
+        Summary {
+            operation: Operation::Overwrite,
+            additional_properties: properties,
+        }
+    }
+
     /// Adds a manifest to the summary collector
     pub fn add_manifest(&mut self, manifest: &ManifestFile) {
         self.trust_partition_metrics = false;
