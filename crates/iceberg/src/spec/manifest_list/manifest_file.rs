@@ -106,6 +106,11 @@ pub struct ManifestFile {
 }
 
 impl ManifestFile {
+    /// Whether this manifest can hold live files. True when its counts are unknown.
+    pub(crate) fn may_have_live_files(&self) -> bool {
+        self.has_added_files() || self.has_existing_files()
+    }
+
     /// Checks if the manifest file has any added files.
     pub fn has_added_files(&self) -> bool {
         self.added_files_count.map(|c| c > 0).unwrap_or(true)

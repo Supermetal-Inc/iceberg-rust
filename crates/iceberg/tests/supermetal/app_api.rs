@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 use iceberg::delete_vector::DeleteVector;
 use iceberg::io::IO_CHUNK_SIZE;
-use iceberg::spec::{DataFile, DataFileFormat};
+use iceberg::spec::{DataFile, DataFileFormat, ManifestEntries, ManifestEntry, ManifestMetadata};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use iceberg::writer::base_writer::deletion_vector_writer::{
@@ -55,6 +55,26 @@ async fn supermetal_calls(
         .add_data_files(files.clone())
         .add_delete_files(files.clone())
         .remove_delete_files(replaced_deletion_vectors)
+        .apply(tx)?;
+    tx.commit_once(catalog).await?;
+
+    // A streaming manifest read in `writer.rs` and `pk_index/rebuild.rs`.
+    if let Some(snapshot) = table.metadata().current_snapshot() {
+        let list = table.manifest_list_reader(snapshot).load().await?;
+        for manifest in list.entries() {
+            let entries: ManifestEntries = table.manifest_reader().read_entries(manifest).await?;
+            let _: &ManifestMetadata = entries.metadata();
+            for entry in entries {
+                let _: ManifestEntry = entry?;
+            }
+        }
+    }
+
+    // A truncate with bounded memory in `executor.rs`.
+    let tx = Transaction::new(table);
+    let tx = tx
+        .truncate_table()
+        .set_snapshot_properties(snapshot_properties.clone())
         .apply(tx)?;
     tx.commit_once(catalog).await?;
 

@@ -17,10 +17,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use futures::TryStreamExt;
-use futures::stream::FuturesUnordered;
+use futures::{StreamExt, stream};
 use ordered_float::OrderedFloat;
 use uuid::Uuid;
 
@@ -33,8 +33,8 @@ use crate::spec::{
     StructType, Summary, TableProperties, set_iceberg_version, update_snapshot_summaries,
 };
 use crate::table::Table;
-use crate::transaction::ActionCommit;
 use crate::transaction::validate::SnapshotValidator;
+use crate::transaction::{ActionCommit, ENTRIES_PER_YIELD, MANIFEST_READ_CONCURRENCY};
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate, metadata_columns};
 
 /// A trait that defines how different table operations produce new snapshots.
@@ -314,10 +314,75 @@ pub(crate) trait ManifestProcess: Send + Sync {
     ) -> Vec<ManifestFile>;
 }
 
-pub(crate) struct SnapshotProducer<'a> {
-    pub(crate) table: &'a Table,
+/// Opens the manifest files of one commit, also from spawned tasks.
+#[derive(Clone)]
+pub(super) struct ManifestWriters {
+    table: Table,
     snapshot_id: i64,
     commit_uuid: Uuid,
+    /// Numbers the manifest files. Clones share it, so no two open the same path.
+    counter: Arc<AtomicU64>,
+}
+
+impl ManifestWriters {
+    fn manifest_path(&self, number: u64) -> Result<String> {
+        Ok(format!(
+            "{}/{}-m{number}.{}",
+            self.table.metadata().metadata_location()?,
+            self.commit_uuid,
+            DataFileFormat::Avro
+        ))
+    }
+
+    pub(super) fn new_manifest_writer(
+        &self,
+        content: ManifestContentType,
+        schema: SchemaRef,
+        partition_spec: PartitionSpecRef,
+    ) -> Result<ManifestWriter> {
+        let path = self.manifest_path(self.counter.fetch_add(1, Ordering::Relaxed))?;
+        let output_file = self.table.file_io().new_output(path)?;
+        let partition_spec = partition_spec.as_ref().clone();
+
+        let builder = if let Some(em) = self.table.encryption_manager() {
+            ManifestWriterBuilder::new_from_encrypted(
+                em.encrypt(output_file),
+                Some(self.snapshot_id),
+                schema,
+                partition_spec,
+            )?
+        } else {
+            ManifestWriterBuilder::new(output_file, Some(self.snapshot_id), schema, partition_spec)
+        };
+
+        match self.table.metadata().format_version() {
+            FormatVersion::V1 => Ok(builder.build_v1()),
+            FormatVersion::V2 => match content {
+                ManifestContentType::Data => Ok(builder.build_v2_data()),
+                ManifestContentType::Deletes => Ok(builder.build_v2_deletes()),
+            },
+            FormatVersion::V3 => match content {
+                ManifestContentType::Data => Ok(builder.build_v3_data()),
+                ManifestContentType::Deletes => Ok(builder.build_v3_deletes()),
+            },
+        }
+    }
+
+    /// Deletes every manifest file opened so far. No clone may still be writing.
+    pub(super) async fn delete_manifests(&self) -> Result<()> {
+        let paths = (0..self.counter.load(Ordering::Relaxed))
+            .map(|number| self.manifest_path(number))
+            .collect::<Result<Vec<_>>>()?;
+        self.table
+            .file_io()
+            .delete_stream(stream::iter(paths))
+            .await
+    }
+}
+
+pub(crate) struct SnapshotProducer<'a> {
+    pub(crate) table: &'a Table,
+    pub(super) manifest_writers: ManifestWriters,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
     added_delete_files: Vec<DataFile>,
@@ -325,8 +390,6 @@ pub(crate) struct SnapshotProducer<'a> {
     pub(crate) deleted_data_files: Vec<DataFile>,
     /// Delete files this commit removes from the table.
     pub(crate) deleted_delete_files: Vec<DataFile>,
-    // Numbers this commit's manifest files. Atomic so `new_manifest_writer` can take `&self`.
-    manifest_counter: AtomicU64,
 }
 
 impl<'a> SnapshotProducer<'a> {
@@ -341,14 +404,17 @@ impl<'a> SnapshotProducer<'a> {
     ) -> Self {
         Self {
             table,
-            snapshot_id: Self::generate_unique_snapshot_id(table),
-            commit_uuid,
+            manifest_writers: ManifestWriters {
+                table: table.clone(),
+                snapshot_id: Self::generate_unique_snapshot_id(table),
+                commit_uuid,
+                counter: Arc::new(AtomicU64::new(0)),
+            },
             snapshot_properties,
             added_data_files,
             added_delete_files,
             deleted_data_files,
             deleted_delete_files,
-            manifest_counter: AtomicU64::new(0),
         }
     }
 
@@ -407,11 +473,11 @@ impl<'a> SnapshotProducer<'a> {
             return Ok(());
         };
 
-        let new_files: HashSet<&str> = self
+        let new_files: HashSet<String> = self
             .added_data_files
             .iter()
             .chain(&self.added_delete_files)
-            .map(|df| df.file_path.as_str())
+            .map(|df| df.file_path.clone())
             .collect();
         if new_files.is_empty() {
             return Ok(());
@@ -424,32 +490,41 @@ impl<'a> SnapshotProducer<'a> {
             .load()
             .await?;
 
-        let new_files_ref = &new_files;
-        let referenced_files: Vec<String> = manifest_list
+        let new_files = Arc::new(new_files);
+        let manifests = manifest_list
             .consume_entries()
             .into_iter()
-            .map(|entry| {
+            .filter(ManifestFile::may_have_live_files)
+            .collect::<Vec<_>>();
+        let mut searches = stream::iter(manifests)
+            .map(|manifest| {
                 let reader = self.table.manifest_reader();
-                runtime.io().spawn(async move { reader.read(&entry).await })
+                let new_files = new_files.clone();
+                runtime
+                    .io()
+                    .spawn(async move {
+                        let entries = reader.read_entries(&manifest).await?;
+                        for (i, entry) in entries.enumerate() {
+                            let entry = entry?;
+                            if entry.is_alive() && new_files.contains(entry.file_path()) {
+                                return Ok(Some(entry.data_file.file_path));
+                            }
+                            if (i + 1).is_multiple_of(ENTRIES_PER_YIELD) {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                        Ok::<_, Error>(None)
+                    })
+                    .abort_on_drop()
             })
-            .collect::<FuturesUnordered<_>>()
-            .try_fold(Vec::new(), |mut acc, manifest| async move {
-                acc.extend(
-                    manifest?
-                        .entries()
-                        .iter()
-                        .filter(|e| new_files_ref.contains(e.file_path()) && e.is_alive())
-                        .map(|e| e.file_path().to_string()),
-                );
-                Ok(acc)
-            })
-            .await?;
+            .buffer_unordered(MANIFEST_READ_CONCURRENCY);
 
-        if !referenced_files.is_empty() {
-            return Err(invalid_data!(
-                "Cannot add files that are already referenced by table, files: {}",
-                referenced_files.join(", ")
-            ));
+        while let Some(result) = searches.next().await {
+            if let Some(path) = result?? {
+                return Err(invalid_data!(
+                    "Cannot add files that are already referenced by table, files: {path}"
+                ));
+            }
         }
 
         Ok(())
@@ -485,38 +560,8 @@ impl<'a> SnapshotProducer<'a> {
         schema: SchemaRef,
         partition_spec: PartitionSpecRef,
     ) -> Result<ManifestWriter> {
-        let new_manifest_path = format!(
-            "{}/{}-m{}.{}",
-            self.table.metadata().metadata_location()?,
-            self.commit_uuid,
-            self.manifest_counter.fetch_add(1, Ordering::Relaxed),
-            DataFileFormat::Avro
-        );
-        let output_file = self.table.file_io().new_output(new_manifest_path)?;
-        let partition_spec = partition_spec.as_ref().clone();
-
-        let builder = if let Some(em) = self.table.encryption_manager() {
-            ManifestWriterBuilder::new_from_encrypted(
-                em.encrypt(output_file),
-                Some(self.snapshot_id),
-                schema,
-                partition_spec,
-            )?
-        } else {
-            ManifestWriterBuilder::new(output_file, Some(self.snapshot_id), schema, partition_spec)
-        };
-
-        match self.table.metadata().format_version() {
-            FormatVersion::V1 => Ok(builder.build_v1()),
-            FormatVersion::V2 => match content {
-                ManifestContentType::Data => Ok(builder.build_v2_data()),
-                ManifestContentType::Deletes => Ok(builder.build_v2_deletes()),
-            },
-            FormatVersion::V3 => match content {
-                ManifestContentType::Data => Ok(builder.build_v3_data()),
-                ManifestContentType::Deletes => Ok(builder.build_v3_deletes()),
-            },
-        }
+        self.manifest_writers
+            .new_manifest_writer(content, schema, partition_spec)
     }
 
     // Check if the partition value is compatible with the partition type.
@@ -629,7 +674,7 @@ impl<'a> SnapshotProducer<'a> {
             ));
         }
 
-        let snapshot_id = self.snapshot_id;
+        let snapshot_id = self.manifest_writers.snapshot_id;
         let format_version = self.table.metadata().format_version();
         let mut manifests = Vec::new();
         for (partition_spec, schema, files) in
@@ -820,9 +865,9 @@ impl<'a> SnapshotProducer<'a> {
         Ok(format!(
             "{}/snap-{}-{}-{}.{}",
             self.table.metadata().metadata_location()?,
-            self.snapshot_id,
+            self.manifest_writers.snapshot_id,
             attempt,
-            self.commit_uuid,
+            self.manifest_writers.commit_uuid,
             DataFileFormat::Avro
         ))
     }
@@ -838,6 +883,33 @@ impl<'a> SnapshotProducer<'a> {
             .validate(self.table, self.table.metadata().current_snapshot_id())
             .await?;
 
+        let deleted_entries = snapshot_produce_operation.delete_entries(&self).await?;
+
+        // Calling self.summary() before self.produce_manifests() is important because self.added_data_files
+        // will be set to an empty vec after self.produce_manifests() returns, resulting in an empty summary
+        // being generated.
+        let summary = self
+            .summary(&snapshot_produce_operation, &deleted_entries)
+            .map_err(|err| {
+                Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.")
+                    .with_source(err)
+            })?;
+
+        let new_manifests = self
+            .produce_manifests(&snapshot_produce_operation, &process, deleted_entries)
+            .await?;
+
+        self.commit_manifests(new_manifests, summary).await
+    }
+
+    /// Writes the manifest list of a snapshot that holds exactly `manifests` and returns the
+    /// [`ActionCommit`] that adds it.
+    pub(super) async fn commit_manifests(
+        self,
+        manifests: Vec<ManifestFile>,
+        summary: Summary,
+    ) -> Result<ActionCommit> {
+        let snapshot_id = self.manifest_writers.snapshot_id;
         let manifest_list_path = self.generate_manifest_list_file_path(0)?;
         let next_seq_num = self.table.metadata().next_sequence_number();
         let first_row_id = self.table.metadata().next_row_id();
@@ -860,38 +932,20 @@ impl<'a> SnapshotProducer<'a> {
 
         let parent_snapshot_id = self.table.metadata().current_snapshot_id();
         let mut manifest_list_writer = match self.table.metadata().format_version() {
-            FormatVersion::V1 => {
-                ManifestListWriter::v1(writer, self.snapshot_id, parent_snapshot_id)
-            }
+            FormatVersion::V1 => ManifestListWriter::v1(writer, snapshot_id, parent_snapshot_id),
             FormatVersion::V2 => {
-                ManifestListWriter::v2(writer, self.snapshot_id, parent_snapshot_id, next_seq_num)
+                ManifestListWriter::v2(writer, snapshot_id, parent_snapshot_id, next_seq_num)
             }
             FormatVersion::V3 => ManifestListWriter::v3(
                 writer,
-                self.snapshot_id,
+                snapshot_id,
                 parent_snapshot_id,
                 next_seq_num,
                 Some(first_row_id),
             ),
         };
 
-        let deleted_entries = snapshot_produce_operation.delete_entries(&self).await?;
-
-        // Calling self.summary() before self.produce_manifests() is important because self.added_data_files
-        // will be set to an empty vec after self.produce_manifests() returns, resulting in an empty summary
-        // being generated.
-        let summary = self
-            .summary(&snapshot_produce_operation, &deleted_entries)
-            .map_err(|err| {
-                Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.")
-                    .with_source(err)
-            })?;
-
-        let new_manifests = self
-            .produce_manifests(&snapshot_produce_operation, &process, deleted_entries)
-            .await?;
-
-        manifest_list_writer.add_manifests(new_manifests.into_iter())?;
+        manifest_list_writer.add_manifests(manifests.into_iter())?;
         let writer_next_row_id = manifest_list_writer.next_row_id();
         let file_metadata = manifest_list_writer.close().await?;
         let encryption_key_id = match encrypted_output {
@@ -907,7 +961,7 @@ impl<'a> SnapshotProducer<'a> {
         let commit_ts = chrono::Utc::now().timestamp_millis();
         let new_snapshot = Snapshot::builder()
             .with_manifest_list(manifest_list_path)
-            .with_snapshot_id(self.snapshot_id)
+            .with_snapshot_id(snapshot_id)
             .with_parent_snapshot_id(self.table.metadata().current_snapshot_id())
             .with_sequence_number(next_seq_num)
             .with_summary(summary)
@@ -946,7 +1000,7 @@ impl<'a> SnapshotProducer<'a> {
             TableUpdate::SetSnapshotRef {
                 ref_name: MAIN_BRANCH.to_string(),
                 reference: SnapshotReference::new(
-                    self.snapshot_id,
+                    snapshot_id,
                     SnapshotRetention::branch(None, None, None),
                 ),
             },

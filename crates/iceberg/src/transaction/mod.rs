@@ -61,6 +61,7 @@ mod overwrite_files;
 mod row_delta;
 mod snapshot;
 mod sort_order;
+mod truncate_table;
 mod update_location;
 mod update_properties;
 mod update_schema;
@@ -83,12 +84,20 @@ pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
 pub use crate::transaction::overwrite_files::OverwriteFilesAction;
 pub use crate::transaction::row_delta::RowDeltaAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
+pub use crate::transaction::truncate_table::TruncateTableAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
 use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
+
+/// How many manifests a commit reads at once to validate it.
+const MANIFEST_READ_CONCURRENCY: usize = 16;
+
+/// How many manifest entries a task decodes before it yields. Decoding never waits, so without
+/// yielding an aborted task would read its manifest to the end.
+const ENTRIES_PER_YIELD: usize = 1024;
 
 /// Table transaction.
 pub struct Transaction {
@@ -155,6 +164,12 @@ impl Transaction {
     /// Overwrite a set of data files of table.
     pub fn overwrite_files(&self) -> OverwriteFilesAction {
         OverwriteFilesAction::new()
+    }
+
+    /// Removes all live data and delete files in one overwrite snapshot. Adds no snapshot when
+    /// the table has no live files.
+    pub fn truncate_table(&self) -> TruncateTableAction {
+        TruncateTableAction::new()
     }
 
     /// Row delta. Adds data files and delete files, and optionally marks

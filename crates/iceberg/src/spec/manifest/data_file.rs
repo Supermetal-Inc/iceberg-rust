@@ -214,6 +214,21 @@ fn promote_partition_value(
 }
 
 impl DataFile {
+    /// Drops the column statistics and split offsets. It assigns new maps because `clear` keeps
+    /// their allocations.
+    pub(crate) fn without_stats(self) -> Self {
+        Self {
+            column_sizes: HashMap::new(),
+            value_counts: HashMap::new(),
+            null_value_counts: HashMap::new(),
+            nan_value_counts: HashMap::new(),
+            lower_bounds: HashMap::new(),
+            upper_bounds: HashMap::new(),
+            split_offsets: None,
+            ..self
+        }
+    }
+
     /// Returns this file's partition tuple normalized to the current schema: a field
     /// promoted (`int` -> `long`, `float` -> `double`) since the manifest was written is
     /// widened to its `current` type; a dropped numeric source, which has no `current`
