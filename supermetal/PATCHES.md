@@ -52,6 +52,7 @@ alone when no later patch depends on it.
 | SM-20 | `feat(storage-opendal): make the write concurrency configurable` | Wasif | none | none, and a good candidate for an upstream PR | none | Upstream lets a `FileIO` set how many parts its writers upload at once |
 | SM-21 | `perf(writer): reduce per-batch Parquet overhead` | Kumar Ujjawal | none | none | `flat_nan_counts_follow_field_names_across_batch_layouts` and the Parquet and rolling writer tests | Upstream skips disabled rolling checks and avoids repeated field matching for flat schemas |
 | SM-22 | `feat(manifest): read a manifest's entries from a stream` | Shani Elharrar | none | #3762 | `manifest::tests::test_entry_reader_streams_what_parse_avro_reads_across_blocks`, `test_parse_manifest_with_repeated_named_type_definitions` | Upstream includes the streaming reader |
+| SM-23 | `feat(manifest): stream entries with manifest list inheritance` | Shubham Sinha | SM-16 and SM-22 | #3762 covers raw entries | `manifest::reader::tests` and `tests/supermetal/app_api.rs` | Upstream streams decrypted entries with inherited values |
 
 ## Behavior a new revision must keep
 
@@ -68,6 +69,7 @@ catches changes to upstream APIs.
 | Type promotion of partition values and bounds | `snapshot::tests::test_partition_values_from_before_a_type_promotion`, `snapshot::tests::test_promote_bound`, `snapshot::tests::test_removed_file_with_a_bound_outside_the_promoted_type`, `row_delta::tests::equality_delete_written_after_a_type_promotion` |
 | Position deletes scoped to one data file | `row_delta::tests::position_deletes_keep_their_file_path_and_pos_bounds` |
 | Deletion vectors sharing a Puffin file | `row_delta::tests::removes_one_deletion_vector_from_a_shared_puffin_file`, `row_delta::tests::rejects_ambiguous_path_only_removal` |
+| Streaming manifest reads and row ID inheritance | `manifest::tests::test_entry_reader_streams_what_parse_avro_reads_across_blocks`, `manifest::reader::tests` |
 | Encrypted tables | `row_delta::tests::rewrites_manifests_of_an_encrypted_table_encrypted` |
 | Sequence numbers of rewritten and deleted entries | `row_delta::tests::remove_delete_file_rewrites_manifest_and_preserves_sequence_numbers` |
 | Concurrent deletes | `overwrite_files::tests::v2_rejects_concurrent_positional_delete`, `v3_rejects_concurrent_deletion_vector`, `rejects_concurrent_delete_across_a_partition_type_promotion`, `validation_ignores_a_replaced_deletion_vector_of_another_file`, `validation_ignores_deletes_that_predate_the_starting_snapshot`, `*_validation_completes` |

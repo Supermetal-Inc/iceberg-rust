@@ -15,7 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::Manifest;
+use std::io::Cursor;
+
+use bytes::Bytes;
+
+use super::{Manifest, ManifestEntryReader, ManifestMetadata};
 use crate::encryption::{EncryptedInputFile, StandardKeyMetadata};
 use crate::error::{Result, invalid_data};
 use crate::io::FileIO;
@@ -27,6 +31,36 @@ pub struct ManifestReader {
     file_io: FileIO,
 }
 
+/// The entries of a manifest, decoded one at a time, with the values they inherit from the manifest list.
+pub struct ManifestEntries {
+    reader: ManifestEntryReader<Cursor<Bytes>>,
+    inheritance: EntryInheritance,
+}
+
+struct EntryInheritance {
+    manifest: ManifestFile,
+    next_row_id: Option<i64>,
+}
+
+impl ManifestEntries {
+    /// Returns the manifest's metadata.
+    pub fn metadata(&self) -> &ManifestMetadata {
+        self.reader.metadata()
+    }
+}
+
+impl Iterator for ManifestEntries {
+    type Item = Result<ManifestEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.reader.next().map(|entry| {
+            let mut entry = entry?;
+            self.inheritance.apply(&mut entry)?;
+            Ok(entry)
+        })
+    }
+}
+
 impl ManifestReader {
     /// Create a manifest reader.
     pub(crate) fn new(file_io: FileIO) -> Self {
@@ -36,6 +70,13 @@ impl ManifestReader {
     /// Read, decrypt, parse and return the manifest described by
     /// `manifest_file`.
     pub async fn read(self, manifest_file: &ManifestFile) -> Result<Manifest> {
+        let mut entries = self.read_entries(manifest_file).await?;
+        let decoded = entries.by_ref().collect::<Result<Vec<_>>>()?;
+        Ok(Manifest::new(entries.reader.metadata, decoded))
+    }
+
+    /// Opens a manifest and returns its entries with manifest list values applied.
+    pub async fn read_entries(self, manifest_file: &ManifestFile) -> Result<ManifestEntries> {
         let input_file = self.file_io.new_input(&manifest_file.manifest_path)?;
         let key_metadata = manifest_file
             .key_metadata
@@ -51,19 +92,44 @@ impl ManifestReader {
             None => input_file.read().await?,
         };
 
-        let (metadata, mut entries) =
-            Manifest::try_from_avro_bytes(&bytes, Some(&manifest_file.manifest_path))?;
-
-        for entry in &mut entries {
-            entry.inherit_data(manifest_file);
-        }
-
-        self.assign_first_row_ids(manifest_file, &mut entries)?;
-
-        Ok(Manifest::new(metadata, entries))
+        Ok(ManifestEntries {
+            reader: ManifestEntryReader::open(
+                Cursor::new(bytes),
+                Some(&manifest_file.manifest_path),
+            )?,
+            inheritance: self.inheritance(manifest_file)?,
+        })
     }
 
-    /// Assigns `first_row_id` to the live data-file entries, following the
+    fn inheritance(&self, manifest_file: &ManifestFile) -> Result<EntryInheritance> {
+        // A `first_row_id` is only valid on data manifests. A stray value on a delete manifest
+        // is a spec violation by the writer, which we surface without failing the read.
+        let next_row_id = match (manifest_file.content, manifest_file.first_row_id) {
+            (ManifestContentType::Deletes, Some(id)) => {
+                tracing::warn!(
+                    "Ignoring first_row_id {id} on delete manifest {}",
+                    manifest_file.manifest_path
+                );
+                None
+            }
+            (ManifestContentType::Data, Some(id)) => Some(i64::try_from(id).map_err(|_| {
+                invalid_data!(
+                    "Invalid first_row_id: {id} (exceeds i64::MAX) in {}",
+                    manifest_file.manifest_path
+                )
+            })?),
+            (_, None) => None,
+        };
+        Ok(EntryInheritance {
+            manifest: manifest_file.clone(),
+            next_row_id,
+        })
+    }
+}
+
+impl EntryInheritance {
+    /// Applies the snapshot id and sequence numbers `entry` inherits, then assigns
+    /// `first_row_id` to the live data-file entries, following the
     /// row-lineage inheritance rules in
     /// <https://github.com/apache/iceberg/blob/main/format/spec.md#first-row-id-inheritance>.
     ///
@@ -72,57 +138,43 @@ impl ManifestReader {
     /// count; entries that already carry a `first_row_id` keep it and do not
     /// advance the counter. Without a manifest-level `first_row_id`, any
     /// inherited per-entry value is cleared so callers never observe a stale id.
+    fn apply(&mut self, entry: &mut ManifestEntry) -> Result<()> {
+        entry.inherit_data(&self.manifest);
+        if self.manifest.content != ManifestContentType::Data {
+            return Ok(());
+        }
+
+        let Some(next_row_id) = &mut self.next_row_id else {
+            // A data manifest with no manifest-level `first_row_id` predates row
+            // lineage; clear any per-entry value inherited from an earlier read.
+            entry.data_file.first_row_id = None;
+            return Ok(());
+        };
+
+        if entry.is_alive() && entry.data_file.first_row_id.is_none() {
+            let record_count = entry.data_file.record_count;
+            entry.data_file.first_row_id = Some(*next_row_id);
+            *next_row_id = next_row_id.checked_add_unsigned(record_count).ok_or_else(|| {
+                invalid_data!("Row ID overflow assigning first_row_id in {}. File first_row_id: {next_row_id}, record count: {record_count}",
+                        self.manifest.manifest_path)
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ManifestReader {
+    /// Applies the inheritance rules to a slice, as upstream's tests call them.
     fn assign_first_row_ids(
         &self,
         manifest_file: &ManifestFile,
         entries: &mut [ManifestEntry],
     ) -> Result<()> {
-        // A `first_row_id` is only valid on data manifests. Delete files always
-        // have a null `first_row_id`, so there is nothing to assign or clear; a
-        // stray value on a delete manifest is a spec violation by the writer,
-        // which we surface without failing the read.
-        if manifest_file.content != ManifestContentType::Data {
-            if let Some(manifest_first_row_id) = manifest_file.first_row_id {
-                tracing::warn!(
-                    "Ignoring first_row_id {manifest_first_row_id} on delete manifest {}",
-                    manifest_file.manifest_path
-                );
-            }
-
-            return Ok(());
-        }
-
-        let Some(manifest_first_row_id) = manifest_file.first_row_id else {
-            // A data manifest with no manifest-level `first_row_id` predates row
-            // lineage; clear any per-entry value inherited from an earlier read.
-            for entry in entries {
-                entry.data_file.first_row_id = None;
-            }
-
-            return Ok(());
-        };
-
-        let mut next_row_id = i64::try_from(manifest_first_row_id).map_err(|_| {
-            invalid_data!("Invalid first_row_id: {manifest_first_row_id} (exceeds i64::MAX)")
-        })?;
-
-        for entry in entries {
-            if !entry.is_alive() {
-                continue;
-            }
-
-            if entry.data_file.first_row_id.is_none() {
-                let file_first_row_id = next_row_id;
-                entry.data_file.first_row_id = Some(file_first_row_id);
-                let record_count = entry.data_file.record_count;
-                next_row_id = file_first_row_id.checked_add_unsigned(record_count).ok_or_else(|| {
-                    invalid_data!("Row ID overflow assigning first_row_id in {}. File first_row_id: {file_first_row_id}, record count: {record_count}",
-                            manifest_file.manifest_path)
-                })?;
-            }
-        }
-
-        Ok(())
+        let mut inheritance = self.inheritance(manifest_file)?;
+        entries
+            .iter_mut()
+            .try_for_each(|entry| inheritance.apply(entry))
     }
 }
 
